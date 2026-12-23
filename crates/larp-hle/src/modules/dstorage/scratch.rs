@@ -51,7 +51,22 @@ impl Scratch {
     }
 
     fn take(slot: Slot, len: usize) -> Result<Self, TryReserveError> {
-        Self::take_with(slot, len, Vec::try_reserve_exact)
+        Self::take_recovering(slot, len, Vec::try_reserve_exact, super::release_caches)
+    }
+
+    fn take_recovering(
+        slot: Slot,
+        len: usize,
+        mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+        release: impl FnOnce(),
+    ) -> Result<Self, TryReserveError> {
+        Self::take_with(slot, len, &mut reserve).or_else(|_| {
+            // The failed checkout has restored live accounting. Free idle
+            // buffers too, leaving any nested source or output intact.
+            POOL.with_borrow_mut(|pool| pool.idle = [Vec::new(), Vec::new()]);
+            release();
+            Self::take_with(slot, len, reserve)
+        })
     }
 
     fn take_with(
@@ -279,5 +294,31 @@ mod tests {
             assert!(pool.idle.iter().map(Vec::capacity).sum::<usize>() <= RETAIN_CAP)
         });
         assert_eq!(Scratch::read(1).unwrap().as_ptr(), at);
+    }
+
+    #[test]
+    fn pressure_retries_once_and_preserves_live_source() {
+        for succeed in [true, false] {
+            let mut source = Scratch::read(16).unwrap();
+            source.fill(42);
+            let mut attempts = 0;
+            let mut releases = 0;
+            let result = Scratch::take_recovering(
+                Slot::Intermediate,
+                RETAIN_CAP + 1,
+                |v, extra| {
+                    attempts += 1;
+                    v.try_reserve_exact(if succeed && attempts == 2 { extra } else { usize::MAX })
+                },
+                || releases += 1,
+            );
+            assert_eq!(result.is_ok(), succeed);
+            assert_eq!((attempts, releases), (2, 1));
+            assert_eq!(&*source, &[42; 16]);
+            drop(result);
+            POOL.with_borrow(|pool| assert_eq!(pool.live, 1));
+            drop(source);
+            POOL.with_borrow(|pool| assert_eq!(pool.live, 0));
+        }
     }
 }

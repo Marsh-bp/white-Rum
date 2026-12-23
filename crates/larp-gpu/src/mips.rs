@@ -734,7 +734,13 @@ static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 /// Lock-free mirror of `MIPS.store.kept_bytes` for frame-thread and worker checks.
 static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 
-fn sync_kept_bytes(m: &Mips) {
+fn sync_kept_bytes(m: &mut Mips) {
+    // Reuse, compaction and pressure can all drain the cache. A refill,
+    // even within the same frame, must start with a fresh budget sample.
+    if m.store.limit != 0 && m.store.kept.is_empty() {
+        m.store.looked = None;
+        m.store.limit = 0;
+    }
     KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
 }
 
@@ -5294,6 +5300,15 @@ mod kept_limit_tests {
         // At the base target, existing heap holes covering the reserve suffice.
         let (_, asked) = in_reserve.unwrap();
         assert_eq!(kept_deficit(asked, 0, f.reserve()), 0);
+    }
+
+    #[test]
+    fn empty_cache_invalidates_the_previous_scene_budget() {
+        let mut m = Mips::default();
+        m.store.looked = Some((crate::frame::current(), 0));
+        m.store.limit = 256 << 20;
+        super::sync_kept_bytes(&mut m);
+        assert_eq!((m.store.looked, m.store.limit), (None, 0));
     }
 
     #[test]

@@ -232,11 +232,21 @@ impl State {
     fn prune(
         &mut self, placement: u64, ranges: &[(usize, usize)], frame: u64, track: bool, retired: &mut Vec<Layout>,
     ) {
+        self.prune_slice(placement, ranges, frame, track, retired, usize::MAX);
+    }
+
+    fn prune_slice(
+        &mut self, placement: u64, ranges: &[(usize, usize)], frame: u64, track: bool,
+        retired: &mut Vec<Layout>, limit: usize,
+    ) {
         self.refused.retain(|r| r.2 == placement && ranges.contains(&(r.0, r.1)));
         for i in (0..self.layouts.len()).rev() {
             let layout = &self.layouts[i];
             if layout.placement == placement && ranges.contains(&layout.range) {
                 continue;
+            }
+            if retired.len() >= limit {
+                break;
             }
             let mut layout = self.layouts.swap_remove(i);
             for &address in layout.places.keys() {
@@ -428,17 +438,42 @@ pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
     RESET_AFTER.store(s.reset.after, Release);
 }
 
+/// Frames between two prunes of the layouts whose reservation the title
+/// freed ([`trim_layouts`]): a second at 60, and a quarter of that under
+/// a tight VRAM budget (`crate::cardmem::tight_budget`).
+fn trim_interval(tight: bool) -> u64 {
+    if tight { 15 } else { 60 }
+}
+
 /// Also run without another placement request. A bare free is invisible to
 /// regions, so only observed cuts and new placements can retire layouts.
 pub(crate) fn trim_layouts() {
-    let mut retired = Vec::new();
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    if s.layouts.is_empty() && s.refused.is_empty() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static RETRY: AtomicBool = AtomicBool::new(false);
+    const BATCH: usize = 2;
+    let frame = crate::frame::current();
+    let last = LAST.load(Relaxed);
+    let interval = if RETRY.load(Relaxed) { 1 } else { trim_interval(crate::cardmem::tight_budget()) };
+    if frame.saturating_sub(last) < interval
+        || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err()
+    {
         return;
     }
-    let (placement, ranges) = crate::regions::pool_snapshot();
-    s.prune(placement, &ranges, crate::frame::current(), let_go(), &mut retired);
+    // Retry a contended snapshot next frame. Split submissions share one batch.
+    RETRY.store(true, Relaxed);
+    let mut retired = Vec::new();
+    let Ok(mut g) = STATE.try_lock() else { return };
+    let Some(s) = g.as_mut() else {
+        RETRY.store(false, Relaxed);
+        return;
+    };
+    if s.layouts.is_empty() && s.refused.is_empty() {
+        RETRY.store(false, Relaxed);
+        return;
+    }
+    let Some((placement, ranges)) = crate::regions::try_pool_snapshot() else { return };
+    s.prune_slice(placement, &ranges, frame, let_go(), &mut retired, BATCH);
+    RETRY.store(retired.len() == BATCH, Relaxed);
     RESET_AFTER.store(s.reset.after, Release);
     drop(g);
     drop(retired);
@@ -2082,6 +2117,20 @@ mod alias_policy_tests {
 #[cfg(test)]
 mod reset_tests {
     use super::*;
+
+    #[test]
+    fn periodic_pruning_batches_dead_layouts_and_preserves_live_ranges() {
+        let mut s = State::default();
+        s.layouts.extend((0..6).map(|id| layout(id, u64::from(id == 3))));
+        for expected in [2, 2, 1] {
+            let mut retired = Vec::new();
+            s.prune_slice(1, &[(0, PAGE)], 10, true, &mut retired, 2);
+            assert_eq!(retired.len(), expected);
+            assert!(retired.iter().all(|l| l.id != 3));
+        }
+        assert_eq!(s.layouts.len(), 1);
+        assert_eq!(s.layouts[0].id, 3);
+    }
 
     fn layout(id: u64, placement: u64) -> Layout {
         let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };

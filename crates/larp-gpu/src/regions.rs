@@ -368,6 +368,14 @@ impl OwnedIndex {
         self.table.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn try_read(&self) -> Option<std::sync::RwLockReadGuard<'_, OwnedTable>> {
+        match self.table.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, OwnedTable> {
         self.table.write().unwrap_or_else(|e| e.into_inner())
     }
@@ -570,7 +578,14 @@ impl OwnedIndex {
     }
 
     fn pool_snapshot(&self, placements: &AtomicU64) -> (u64, Vec<(usize, usize)>) {
-        let table = self.read();
+        Self::snapshot_from(&self.read(), placements)
+    }
+
+    fn try_pool_snapshot(&self, placements: &AtomicU64) -> Option<(u64, Vec<(usize, usize)>)> {
+        Some(Self::snapshot_from(&*self.try_read()?, placements))
+    }
+
+    fn snapshot_from(table: &OwnedTable, placements: &AtomicU64) -> (u64, Vec<(usize, usize)>) {
         let placement = placements.load(Relaxed);
         let ranges = match table.pool_count {
             0 => Vec::new(),
@@ -1134,6 +1149,11 @@ pub(crate) fn pool_at(address: usize) -> Option<(u64, (usize, usize))> {
 /// All remaining reservations of one placement, including fragments after cuts.
 pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
     OWNED.pool_snapshot(&POOL_PLACEMENTS)
+}
+
+/// Non-blocking snapshot of the remaining reservations of one placement.
+pub(crate) fn try_pool_snapshot() -> Option<(u64, Vec<(usize, usize)>)> {
+    OWNED.try_pool_snapshot(&POOL_PLACEMENTS)
 }
 
 /// The pages of title memory in `[from, to)` that show a physical page now,

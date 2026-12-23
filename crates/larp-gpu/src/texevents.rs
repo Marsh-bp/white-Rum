@@ -360,15 +360,45 @@ fn unaligned_blocks() -> bool {
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
 /// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+type ShapeKey = ([u32; 14], u32, bool);
+
+// Keep hits read-only. A stream of distinct descriptions (including failed
+// layouts) must not retain every layout and footprint table for the run.
+// Live textures own their own Arc and survive FIFO eviction.
+const MAX_SHAPES: usize = 4096;
+#[derive(Default)]
+struct ShapeCache {
+    entries: BTreeMap<ShapeKey, Option<Arc<Shape>>>,
+    order: VecDeque<ShapeKey>,
+}
+
+static SHAPES: Mutex<ShapeCache> = Mutex::new(ShapeCache { entries: BTreeMap::new(), order: VecDeque::new() });
+
+fn cache_shape(cache: &Mutex<ShapeCache>, key: ShapeKey, made: Option<Arc<Shape>>) -> Option<Arc<Shape>> {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // A concurrent miss may have populated this key while we built it.
+    if let Some(hit) = cache.entries.get(&key) {
+        return hit.clone();
+    }
+    let retired = if cache.order.len() == MAX_SHAPES {
+        let oldest = cache.order.pop_front().unwrap();
+        cache.entries.remove(&oldest)
+    } else {
+        None
+    };
+    cache.order.push_back(key);
+    cache.entries.insert(key, made.clone());
+    drop(cache);
+    drop(retired);
+    made
+}
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
+    let id = (*key, first, handle);
+    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&id) {
         return s.clone();
     }
-    let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
+    cache_shape(&SHAPES, id, make_shape(key, first, handle).map(Arc::new))
 }
 
 /// The shape of a texture of description `key` whose view shows the levels
@@ -2134,6 +2164,17 @@ fn make_upload(want: Want) -> Option<Made> {
 }
 
 impl Queue {
+    // Uploads only append until taken as a whole. A competing take can
+    // replace the entire queue, so validate the last event by identity.
+    fn after_read(&self, read: &Option<(usize, Arc<Late>)>) -> &[Pending] {
+        if let Some((last, event)) = read
+            && self.uploads.get(*last).is_some_and(|p| Arc::ptr_eq(&p.late, event))
+        {
+            return &self.uploads[last + 1..];
+        }
+        &self.uploads
+    }
+
     // upload_then rechecks this under QUEUE after every arena wait.
     fn may_upload(&self, late: &Late, by_drain: bool, len: u64) -> bool {
         (by_drain || self.bytes == 0 || self.bytes.saturating_add(len) <= BOUND)
@@ -5425,13 +5466,16 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
+    let mut checked: Option<(usize, Arc<Late>)> = None;
     let (pending, mut mirrors, unbind, changed_mips) = loop {
         let taken = with_queue(|q| {
-            let unread: Vec<_> = q.uploads.iter()
+            let unread: Vec<_> = q.after_read(&checked)
+                .iter()
                 .filter(|p| p.late.state().pending())
                 .map(|p| p.late.clone())
                 .collect();
             if !unread.is_empty() {
+                checked = q.uploads.last().map(|p| (q.uploads.len() - 1, p.late.clone()));
                 return Err(unread);
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.changed_mips.is_empty() {
@@ -8763,5 +8807,50 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+}
+
+#[cfg(test)]
+mod shape_cache_tests {
+    use super::*;
+
+    #[test]
+    fn shape_churn_bounds_negative_entries_and_releases_only_cache_ownership() {
+        let cache = Mutex::new(ShapeCache::default());
+        let key = [3, 0, 0, 0, 48, 0, 48, 0x10001, 28, 1, 0, 1, 0, 0];
+        let id = (key, 0, true);
+        let live = cache_shape(&cache, id, make_shape(&key, 0, true).map(Arc::new)).unwrap();
+        assert!(Arc::ptr_eq(&live, &cache_shape(&cache, id, None).unwrap()));
+        for first in 1..=MAX_SHAPES as u32 {
+            assert!(cache_shape(&cache, (key, first, true), None).is_none());
+        }
+        let cache = cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), MAX_SHAPES);
+        assert_eq!(cache.order.len(), MAX_SHAPES);
+        assert!(!cache.entries.contains_key(&id));
+        assert_eq!(Arc::strong_count(&live), 1);
+        assert_eq!(live.base, 0);
+    }
+
+    #[test]
+    fn drain_scan_resumes_past_checked_uploads_until_the_queue_is_taken() {
+        let address = crate::mips::HANDLE | (1 << 24) | 0x710;
+        let hosted = Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
+        let shape = Arc::new(make_shape(&[3, 0, 0, 0, 48, 0, 48, 0x10001, 28, 1, 0, 1, 0, 0], 0, true).unwrap());
+        let first = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
+        let second = Late::new(hosted, shape, address + 1, ReadBy::Either);
+        let mut q = Queue::default();
+        q.uploads.push(Pending { late: first.clone(), frame: 1 });
+        let checked = q.uploads.last().map(|p| (q.uploads.len() - 1, p.late.clone()));
+        assert!(q.after_read(&checked).is_empty());
+        q.uploads.push(Pending { late: second.clone(), frame: 1 });
+        assert_eq!(q.after_read(&checked).len(), 1);
+        assert!(Arc::ptr_eq(&q.after_read(&checked)[0].late, &second));
+        // A different queue replacement resets the cursor to the full slice.
+        q.uploads.clear();
+        q.uploads.push(Pending { late: second.clone(), frame: 2 });
+        assert_eq!(q.after_read(&checked).len(), 1);
+        assert!(Arc::ptr_eq(&q.after_read(&checked)[0].late, &second));
+        assert_eq!(first.state().pending(), true);
     }
 }

@@ -1545,19 +1545,24 @@ impl Lane {
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self, lane_id: u64) -> Option<u64> {
         let mut sync_us = None;
+        let first_read = self.running.first_key_value().map(|r| *r.0)
+            .or_else(|| self.reads.front().map(|r| r.0));
         while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
+            if first_read.is_some_and(|s| s < seq) {
                 return sync_us;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
                 return sync_us;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
-            let result = first.unwrap_or(S_OK);
+            let result = if self.failures.is_empty() {
+                S_OK
+            } else {
+                let later = self.failures.split_off(&seq);
+                std::mem::replace(&mut self.failures, later)
+                    .into_values()
+                    .next()
+                    .unwrap_or(S_OK)
+            };
             if let Some(slot) = status.state().notices.get(status.index as usize) {
                 slot.publish(status.generation, status.done_us, result, poll_clock_us);
             }
@@ -1575,13 +1580,22 @@ impl Lane {
 /// bounded scratch allowance. Larger bounce buffers still need admission
 /// control because Scratch's retention cap does not bound allocations.
 fn staging_bytes(request: &Request) -> u64 {
-    if request.options & MEMORY_SOURCE != 0
+    let source = if request.options & MEMORY_SOURCE != 0
         || (request.options & (ZLIB | BCPACK) == 0
             && request.source_size as usize <= scratch::RETAIN_CAP)
     {
         0
     } else {
         u64::from(request.source_size)
+    };
+    // unpacked_source holds the source while inflating into a second buffer.
+    // Even borrowed inputs can require a large private BCPack intermediate.
+    if request.options & ZLIB != 0 && request.options & BCPACK != 0
+        && request.intermediate_size as usize > scratch::RETAIN_CAP
+    {
+        source + u64::from(request.intermediate_size)
+    } else {
+        source
     }
 }
 
@@ -2473,6 +2487,13 @@ fn note_transient_retry(error: &std::io::Error) {
     }
 }
 
+/// Leave active reads, decoded Arcs and the writer's current batch alone.
+#[cold]
+pub(super) fn release_caches() {
+    store::release_queued();
+    inflate_cache::release_decoded();
+}
+
 /// The range has already been checked against the file length. Report the
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
@@ -2482,7 +2503,7 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
         out,
         offset,
         |buf, at| shield::file_read(|| file.seek_read(buf, at)),
-        inflate_cache::release_decoded,
+        release_caches,
         shield::retry_wait,
     )
 }
@@ -3028,6 +3049,8 @@ mod queue_tests {
         push_read(&mut lanes, 2, 32);
         let status = push_status(&mut lanes, 2);
         assert_eq!(lanes.queued_pressure(), (3, Some(first), true));
+        // Keep lane 1 slightly ahead so it claims the only staging slot before lane 2.
+        lanes.clock[3] = 1;
         let running = lanes.start().unwrap();
         assert_eq!(running.lane, 1);
         assert!(lanes.start().is_none());
@@ -3182,6 +3205,7 @@ mod queue_tests {
         for class in 0..3 {
             let (mut lanes, status) = realtime_barrier(1, true);
             lanes.lanes.get_mut(&1).unwrap().class = class;
+            lanes.clock[3] = 1;
             assert!(!is_complete(status.array, 0));
             assert_eq!(lanes.start_read(true, false).unwrap().lane, 1);
         }
@@ -3209,6 +3233,8 @@ mod queue_tests {
     fn interleaved_high_reads_do_not_reset_the_realtime_override_limit() {
         let (mut lanes, status) = realtime_barrier(8, true);
         assert_eq!(status.state().result(0, || 20), E_PENDING);
+        // High reads cost 30 ticks each; give High a tiny debt or let Realtime win the initial tie
+        // so both interleave across overrides without resetting the limit.
         lanes.lanes.insert(3, Lane::new(1, 8));
         // High reads cost 30 ticks each, just under the 32-tick realtime reads.
         for _ in 0..4 {
@@ -3424,6 +3450,30 @@ mod queue_tests {
     }
 
     #[test]
+    fn oversized_two_stage_inflates_share_staging_even_for_borrowed_sources() {
+        let request = Request { intermediate_size: 12 << 20, ..test_req(1 << 20, ZLIB | BCPACK) };
+        assert_eq!(staging_bytes(&request), 13 << 20);
+        assert_eq!(staging_bytes(&Request { options: ZLIB, ..request }), 1 << 20);
+        assert_eq!(staging_bytes(&Request { options: BCPACK, ..request }), 1 << 20);
+        assert_eq!(staging_bytes(&Request { intermediate_size: 8 << 20, ..request }), 1 << 20);
+        let borrowed = Request { options: request.options | MEMORY_SOURCE, ..request };
+        let mut lanes = test_lanes(8 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        for req in [borrowed, request] {
+            lanes.lanes[&1].unsubmitted.lock().unwrap().push(Command::Read(QueuedRequest::new(req), None));
+        }
+        lanes.submit(1);
+        let first = lanes.start().unwrap();
+        assert_eq!(first.staging, 12 << 20);
+        assert!(lanes.start().is_none());
+        lanes.finish(&first, Err(E_OUTOFMEMORY));
+        let next = lanes.start().unwrap();
+        assert_eq!(next.staging, 13 << 20);
+        lanes.finish(&next, Ok(()));
+        assert_eq!(lanes.staged, 0);
+    }
+
+    #[test]
     fn plain_reads_do_not_block_decode_and_large_reads_release_staging_on_failure() {
         let mut lanes = test_lanes(8 << 20);
         lanes.lanes.insert(1, Lane::new(0, 8));
@@ -3443,9 +3493,13 @@ mod queue_tests {
         lanes.release_staging(&mut compressed);
         let large = lanes.start().unwrap();
         assert_eq!(lanes.staged, 9 << 20);
-        lanes.finish(&large, Err(END_OF_FILE));
+        push_read(&mut lanes, 1, 1 << 20);
+        assert!(lanes.start().is_none());
         lanes.finish(&plain, Ok(()));
         lanes.finish(&compressed, Ok(()));
+        lanes.finish(&large, Err(END_OF_FILE));
+        let resumed = lanes.start().unwrap();
+        lanes.finish(&resumed, Ok(()));
         assert_eq!(lanes.staged, 0);
         assert_eq!(staging_bytes(&test_req(6 << 20, MEMORY_SOURCE)), 0);
         assert_eq!(staging_bytes(&test_req(6 << 20, MEMORY_SOURCE | ZLIB)), 0);
@@ -3989,6 +4043,49 @@ mod queue_tests {
     }
 
     #[test]
+    fn consecutive_statuses_report_only_their_own_reads_in_sequence_order() {
+        let mut lanes = test_lanes(STAGING);
+        let lane = Lane::new(0, 8);
+        let state = StatusArray::new(3, false);
+        for index in 0..3 {
+            assert!(state.begin(index).is_some());
+        }
+        let array: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            state,
+        ).cast();
+        let results = || [0, 1, 2].map(|index| status_result(array, index));
+        let mut batch = lane.unsubmitted.lock().unwrap();
+        for (index, reads) in [2, 0, 1].into_iter().enumerate() {
+            for _ in 0..reads {
+                batch.push(Command::Read(QueuedRequest::new(test_req(64, ZLIB)), None));
+            }
+            add_ref_instance(array);
+            batch.push(Command::Status(Status {
+                array,
+                index: index as u32,
+                submitted: Stamp::now(),
+                submitted_at: None,
+                generation: 0,
+                done_us: 0,
+            }));
+        }
+        drop(batch);
+        lanes.lanes.insert(1, lane);
+        assert!(lanes.submit(1));
+        let first = lanes.start().unwrap();
+        let second = lanes.start().unwrap();
+        let last = lanes.start().unwrap();
+        lanes.finish(&last, Err(INVALID_DATA));
+        lanes.finish(&second, Err(INVALID_DATA));
+        assert_eq!(results(), [E_PENDING; 3]);
+        lanes.finish(&first, Err(E_OUTOFMEMORY));
+        assert_eq!(results(), [E_OUTOFMEMORY, S_OK, INVALID_DATA]);
+        assert!(lanes.lanes[&1].failures.is_empty());
+        assert_eq!(release::<StatusArray>(array.cast()), 0);
+    }
+
+    #[test]
     fn start_bounds_high_lane_wait_with_full_probe() {
         check_high_lane_wait(true);
     }
@@ -4033,11 +4130,13 @@ mod queue_tests {
         }
         lanes.submit(HIGH_B);
 
-        let mut normal = lanes.start().expect("normal wins the initial class tie");
+        // Start normal just ahead of high so this exercises repeated staging bypasses.
+        lanes.clock[2] = 1;
+        let mut normal = lanes.start().expect("normal has less service debt");
         assert_eq!(normal.lane, NORMAL);
         for _ in 0..=MAX_HOL_BYPASS {
             // Only B fits beside normal. Its 60 MiB output costs as much at high
-            // priority as 6 MiB at normal priority, restoring the class tie.
+            // priority as 6 MiB at normal priority, preserving the one-tick lead.
             let bypass = lanes.start();
             if let Some(b) = &bypass {
                 assert_eq!(b.lane, HIGH_B);

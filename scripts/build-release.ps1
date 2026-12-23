@@ -56,6 +56,7 @@ param(
     [string]$PgoProfdata,
     [switch]$AllowSlowToolchain,
     [string]$Toolchain,
+    [string]$TargetCpu = 'x86-64-v3',
     [switch]$SkipManifestCheck,
     [switch]$Help
 )
@@ -424,7 +425,7 @@ if ($SkipBuild) {
 
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     $selector = @(if ($Toolchain) { "+$Toolchain" })
-    $flags = @('-C', 'target-cpu=x86-64-v3')
+    $flags = @('-C', "target-cpu=$TargetCpu")
     if ($PgoProfdata) { $flags += @('-C', "profile-use=$PgoProfdata") }
     $runtimeEnv = @{
         DXC = $dxc
