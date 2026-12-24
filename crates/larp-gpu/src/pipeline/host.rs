@@ -1112,6 +1112,88 @@ pub(crate) struct BuiltPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
 }
 
+/// Per-stage bind metadata precomputed once when creating [`HostPipeline`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StageBindSummary {
+    pub(crate) has_promoted_views: bool,
+    pub(crate) promoted_read_only: bool,
+    pub(crate) promoted_total_args: usize,
+    pub(crate) is_v2_inline: bool,
+    pub(crate) invalid_v2_inline: bool,
+    pub(crate) has_uavs: bool,
+}
+
+impl StageBindSummary {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute(
+        is_v2_inline: bool,
+        needs_inline_v2: bool,
+        has_user_data: bool,
+        promoted_srvs: usize,
+        promoted_table_srvs: usize,
+        has_promoted_bundle: bool,
+        promoted_cbvs: usize,
+        promoted_table_uavs_empty: bool,
+        has_promoted_uav_bundle: bool,
+        has_root_uavs: bool,
+    ) -> Self {
+        let has_promoted_views = is_v2_inline
+            || promoted_table_srvs > 0
+            || has_promoted_bundle
+            || !promoted_table_uavs_empty
+            || has_promoted_uav_bundle;
+        let promoted_read_only = promoted_table_uavs_empty && !has_promoted_uav_bundle;
+        let promoted_total_args =
+            promoted_srvs + promoted_table_srvs + usize::from(has_promoted_bundle) + promoted_cbvs;
+        Self {
+            has_promoted_views,
+            promoted_read_only,
+            promoted_total_args,
+            is_v2_inline,
+            invalid_v2_inline: needs_inline_v2 && (!is_v2_inline || !has_user_data),
+            has_uavs: has_root_uavs || !promoted_table_uavs_empty || has_promoted_uav_bundle,
+        }
+    }
+
+    pub(crate) fn from_stage(stage: &Stage) -> Self {
+        let plan = &stage.plan;
+        Self::compute(
+            plan.inline.as_deref().is_some_and(|p| p.v2),
+            plan.needs_inline_v2,
+            stage.user_data.is_some(),
+            stage.promoted_srvs.len(),
+            stage.promoted_table_srvs.len(),
+            stage.promoted_bundle.is_some(),
+            stage.promoted_cbvs.len(),
+            stage.promoted_table_uavs.is_empty(),
+            stage.promoted_uav_bundle.is_some(),
+            !stage.root_uavs.is_empty(),
+        )
+    }
+}
+
+/// Whole-pipeline bind flags precomputed once when creating [`HostPipeline`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PipelineBindSummary {
+    pub(crate) any_lists: bool,
+    pub(crate) any_promoted_srvs: bool,
+    pub(crate) any_promoted_views: bool,
+    pub(crate) any_promoted_cbvs: bool,
+}
+
+impl PipelineBindSummary {
+    pub(crate) fn from_stages(stages: &[Stage], stage_summaries: &[StageBindSummary]) -> Self {
+        let mut summary = Self::default();
+        for (stage, stage_summary) in stages.iter().zip(stage_summaries) {
+            summary.any_lists |= stage.plan.lists;
+            summary.any_promoted_srvs |= !stage.promoted_srvs.is_empty();
+            summary.any_promoted_views |= stage_summary.has_promoted_views;
+            summary.any_promoted_cbvs |= !stage.promoted_cbvs.is_empty();
+        }
+        summary
+    }
+}
+
 /// Runtime metadata belongs to the finished pipeline. The same translation
 /// (and its Plan) can occur at different root offsets and with a different
 /// data volatility depending on the other stage.
@@ -1128,6 +1210,9 @@ pub(crate) struct HostPipeline {
     /// Parallel to built.stages, empty unless sharing or content replay needs it.
     pub(crate) view_uses: Box<[StageViews]>,
     pub(crate) share_inputs: bool,
+    /// Per-stage bind metadata precomputed at pipeline creation.
+    pub(crate) stage_summaries: Box<[StageBindSummary]>,
+    pub(crate) bind_summary: PipelineBindSummary,
 }
 
 /// Index into the finished stage's consumer arrays. They already carry
@@ -1565,8 +1650,19 @@ impl HostPipeline {
             [stage] if built.compute => super::rr_raw::RawSibling::of(stage, &built.root),
             _ => None,
         };
+        let stage_summaries: Box<[StageBindSummary]> = built.stages.iter().map(StageBindSummary::from_stage).collect();
+        let bind_summary = PipelineBindSummary::from_stages(&built.stages, &stage_summaries);
         Some(HostPipeline {
-            built, indirect, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+            built,
+            indirect,
+            raw,
+            first_bind: FirstBind::default(),
+            static_data_params,
+            rtas_params,
+            view_uses,
+            share_inputs,
+            stage_summaries,
+            bind_summary,
         })
     }
 }
@@ -4050,5 +4146,29 @@ pub(super) mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    #[test]
+    fn stage_bind_summary_precomputes_views_uavs_and_v2_guards() {
+        let s_ro = StageBindSummary::compute(false, false, true, 2, 1, true, 3, true, false, false);
+        assert!(s_ro.has_promoted_views);
+        assert!(s_ro.promoted_read_only);
+        assert_eq!(s_ro.promoted_total_args, 2 + 1 + 1 + 3);
+        assert!(!s_ro.is_v2_inline);
+        assert!(!s_ro.invalid_v2_inline);
+        assert!(!s_ro.has_uavs);
+
+        let s_uav = StageBindSummary::compute(false, false, true, 0, 0, false, 1, false, false, false);
+        assert!(s_uav.has_promoted_views);
+        assert!(!s_uav.promoted_read_only);
+        assert!(s_uav.has_uavs);
+
+        let s_v2_ok = StageBindSummary::compute(true, true, true, 0, 0, false, 0, true, false, false);
+        assert!(s_v2_ok.is_v2_inline);
+        assert!(!s_v2_ok.invalid_v2_inline);
+        assert!(s_v2_ok.has_promoted_views);
+
+        let s_v2_missing_ud = StageBindSummary::compute(true, true, false, 0, 0, false, 0, true, false, false);
+        assert!(s_v2_missing_ud.invalid_v2_inline);
     }
 }

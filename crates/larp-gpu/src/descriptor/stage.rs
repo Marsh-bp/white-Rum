@@ -758,6 +758,20 @@ fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
 }
 
+/// A list-local fallback descriptor has no staged range to invalidate
+/// when the registry swaps a mip handle's backing texture.
+pub(crate) fn fallback_mip_stamp(view: &View) -> u64 {
+    if let View::Placed(false, resource, desc) = view
+        && resource[0] != BUFFER
+    {
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        if crate::mips::is_handle(address) {
+            return mip_version(address).load(SeqCst);
+        }
+    }
+    0
+}
+
 /// After a registry transaction, once per distinct changed handle. Publish
 /// all stamps first, then take each index once, never nested. A making
 /// either sees the exchange, fails its stamp check under the index lock,

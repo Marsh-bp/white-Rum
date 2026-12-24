@@ -2270,6 +2270,7 @@ fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
+    crate::poolheap::trim_layouts();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -2284,7 +2285,6 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::rt::trim_live_tables();
-    crate::poolheap::trim_layouts();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
     trim_idle_bind_spares();
@@ -11757,9 +11757,14 @@ impl SubmitCopies {
 /// landing writes. Wait predicates and post-watch checks use the live line.
 fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
     use std::sync::Arc;
+    thread_local! {
+        static SUBMIT_OWNERS: std::cell::RefCell<FastMap<usize, Arc<crate::shadow::Shadow>>> =
+            std::cell::RefCell::new(FastMap::default());
+    }
     PLANNED.with(|p| p.borrow_mut().reuse());
     let planning = late && (copy_late() || refresh_late() || fill_late());
-    let mut owners = FastMap::default();
+    let mut owners = SUBMIT_OWNERS.take();
+    owners.reuse();
     if late {
         let line = line();
         copies.snapshot(&line);
@@ -11780,6 +11785,9 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
     if planning && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
     }
+    // Release any strong shadow references before parking capacity in TLS.
+    owners.reuse();
+    SUBMIT_OWNERS.set(owners);
 }
 
 /// Repeated lists share one step address and one upload destination. If
@@ -11823,8 +11831,14 @@ fn plan_card_order(
     let mut plan = PLANNED.take();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
+    thread_local! {
+        static PLAN_READS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PLAN_WRITES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut reads = PLAN_READS.take();
+    reads.clear();
+    let mut writes = PLAN_WRITES.take();
+    writes.clear();
     fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
@@ -12007,6 +12021,10 @@ fn plan_card_order(
         }
     }
     PLANNED.set(plan);
+    reads.clear();
+    PLAN_READS.set(reads);
+    writes.clear();
+    PLAN_WRITES.set(writes);
 }
 
 /// After the submission's write-watch asking: takes off the plan
@@ -21092,6 +21110,8 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// Reused buffer for `watch::ask_ahead` across flushes.
+    ranges: Vec<(usize, usize)>,
 }
 
 /// What a batch has gathered for one copy.
@@ -21245,13 +21265,14 @@ impl Batch {
         let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.from <= r.to && !r.shadow.unwatched())
-                .map(|r| (r.from, r.to))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+            self.ranges.clear();
+            self.ranges.extend(
+                self.refreshes
+                    .iter()
+                    .filter(|r| r.from <= r.to && !r.shadow.unwatched())
+                    .map(|r| (r.from, r.to)),
+            );
+            crate::watch::ask_ahead(&self.ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
